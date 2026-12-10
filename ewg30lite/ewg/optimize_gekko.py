@@ -60,6 +60,7 @@ class _Builder:
             terms = [x[i] * M[i, c] for i in range(M.shape[0]) if M[i, c] != 0.0]
             g_raw.append(_msum(terms) if terms else self.m.Const(0.0))
         self.S_g = _msum(g_raw)
+        self.graw = {ox: gr for ox, gr in zip(FULL_OXIDES, g_raw)}
         self.g = {ox: self.I(gr / self.S_g, name=f"m_{ox}")
                   for ox, gr in zip(FULL_OXIDES, g_raw)}
 
@@ -150,7 +151,7 @@ class _Builder:
         xn = self.mole(pk)
         a, b = xn["Al2O3"], xn["B2O3"]
         xm = {"Al2O3*Al2O3": a * a, "Al2O3*B2O3": a * b, "B2O3*B2O3": b * b,
-              "(Al2O3)^3": a ** 3, "(Al2O3)^4": a ** 4}
+              "(Al2O3)^3": a * a * a, "(Al2O3)^4": a * a * a * a}
         feat = dict(xn); feat.update(xm)
         return self.linear_cross(P.M30["pct"]["terms"], feat), feat
 
@@ -183,10 +184,23 @@ class _Builder:
         return v if v is not None else self.m.Const(0.0), feat
 
     def pqm(self, model):
+        # mirror properties._pqm_model exactly: linear terms over the mass
+        # basis (kS1200 excluded, missing keys -> 0) PLUS the cross products
+        # a*b for '*'-keyed terms (engine: gm.get(a,0)*gm.get(b,0)).
         terms = P.M30[model]["terms"]
         nk = [k for k in terms if "*" not in k and k != "kS1200"]
         feat = dict(self.mass(nk))
-        return self.linear_cross(terms, feat), feat
+        gm0 = self.m.Const(0.0)
+        for k, c in terms.items():
+            if "*" in k:
+                a_, b_ = k.split("*")
+                pa = feat.get(a_, gm0)
+                pb = feat.get(b_, gm0)
+                feat[k] = self.I(pa * pb, name=f"x_{k.replace('*', '_')}")
+        v = self.m.Const(0.0)
+        for k, cc in terms.items():
+            v = v + cc * feat.get(k, gm0)
+        return v, feat
 
     def wso3_expr(self):
         terms = P.M30["so3"]["terms"]
@@ -249,7 +263,7 @@ class _Builder:
         C = xn["SiO2"] + 1.5 * xn["P2O5"] + 2.0 * xn["B2O3"]
         S = A + Bv + C
         return m_sqrt3() * C / (2 * S) - a_c - b_c * (2 * Bv + C) / (2 * S) \
-            - cc * (2 * Bv + C) ** 2 / (4 * S * S)
+            - cc * (2 * Bv + C) * (2 * Bv + C) / (4 * S * S)
 
     def nali(self):
         gN, gL = self.g.get("Na2O", self.m.Const(0.0)), self.g.get("Li2O", self.m.Const(0.0))
@@ -447,7 +461,9 @@ def formulate_gekko(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
         npp = b.neph_p()
         npp = b.I(npp, name="np_P")
 
-        g = lambda o: b.g.get(o, b.m.Const(0.0))
+        # engine MV windows are on the AR MASS glass (optimize.formulate);
+        # b.g is the mole basis, so normalize the raw mass rows by S here.
+        g = lambda o: b.graw.get(o, b.m.Const(0.0)) / b.S_g
         uc = (ucomp or {}).get
 
         ln = math.log
@@ -477,26 +493,27 @@ def formulate_gekko(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
             QUAD.append((f"cc{el.lower()}", tot_tclp, D_cc / k_tclp, 10.0))
             k_map[f"cc{el.lower()}"] = k_tclp
         tot_v15, k_v15 = _quadtot(b, "viscosity", fx15)
-        D_el = m.log10(eta15) - math.log10(P.ETA1150_RANGE[0])
+        # vft() already returns log10(eta); no extra log10
+        D_el = eta15 - math.log10(P.ETA1150_RANGE[0])
         MARGIN.append(("eta1150_lo", D_el))
         QUAD.append(("eta1150_lo", tot_v15, D_el / k_v15, 1.0))
         k_map["eta1150_lo"] = k_v15
-        D_eh = math.log10(P.ETA1150_RANGE[1]) - m.log10(eta15)
+        D_eh = math.log10(P.ETA1150_RANGE[1]) - eta15
         MARGIN.append(("eta1150_up", D_eh))
         QUAD.append(("eta1150_up", tot_v15, D_eh / k_v15, 1.0))
         k_map["eta1150_up"] = k_v15
         tot_v11, k_v11 = _quadtot(b, "viscosity", fx11)
-        D_e1 = math.log10(P.ETA1100_MAX) - m.log10(eta11)
+        D_e1 = math.log10(P.ETA1100_MAX) - eta11
         MARGIN.append(("eta1100_up", D_e1))
         QUAD.append(("eta1100_up", tot_v11, D_e1 / k_v11, 1.0))
         k_map["eta1100_up"] = k_v11
         tot_e11, k_e11 = _quadtot(b, "ec", fx11)
-        D_cl = m.log10(ec11) - math.log10(P.EC1100_MIN)
+        D_cl = ec11 - math.log10(P.EC1100_MIN)
         MARGIN.append(("ec1100_lo", D_cl))
         QUAD.append(("ec1100_lo", tot_e11, D_cl / k_e11, 1.0))
         k_map["ec1100_lo"] = k_e11
         tot_e12, k_e12 = _quadtot(b, "ec", fx12)
-        D_ch = math.log10(P.EC1200_MAX) - m.log10(ec12)
+        D_ch = math.log10(P.EC1200_MAX) - ec12
         MARGIN.append(("ec1200_up", D_ch))
         QUAD.append(("ec1200_up", tot_e12, D_ch / k_e12, 1.0))
         k_map["ec1200_up"] = k_e12
@@ -577,8 +594,14 @@ def formulate_gekko(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
             if mg_name in quadmap:
                 tot, dok, sc = quadmap[mg_name]
                 tot = b.I(tot, name=f"tot_{mg_name}")
-                up = b.I(k_map[mg_name] * m.sqrt(tot), name=f"up_{mg_name}")
-                obj = b.I(e - up, name=f"mg_{i}_{mg_name}")
+                kk = float(k_map[mg_name])
+                # SQUARED reformulation (no sqrt, no max in the APM):
+                #   D >= k*sqrt(tot)  <=>  D >= 0  AND  D^2 >= k^2 * tot
+                # (k > 0; tot from f' M f with M PSD, only noise-negative)
+                if not FP:
+                    m.Equation(e >= -1e-12)
+                    m.Equation(e * e >= kk * kk * tot)
+                obj = b.I(e, name=f"mg_{i}_{mg_name}")
                 sc_ = scales[_ORDER.index(mg_name)]
             else:
                 obj = b.I(e, name=f"mg_{i}_{mg_name}")
@@ -711,9 +734,9 @@ def formulate_gekko(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
 
 
     # gates: TL-P/TL-Zr variants — only waste-derived P2O5/Zircon add Zr
-    variants = []
-    for tlp_o, tlz_o in ((False, False), (True, False), (False, True), (True, True)):
-        variants.append((False, tlp_o, tlz_o))
+    # EWG_V2O5=1 forces the V2O5 gate open (pyomo formulation phase 2).
+    if os.environ.get("EWG_V2O5") == "1" and allow_v2o5 is None:
+        allow_v2o5 = True
     best = None
     gate_pending = allow_v2o5 is None
     ext_seed = getattr(formulate_gekko, '_seed_x', None)
