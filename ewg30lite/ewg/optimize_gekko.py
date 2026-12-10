@@ -409,8 +409,12 @@ def formulate_gekko(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
                 (x[i]).upper = 0.0
             if nm != "Waste":
                 pass
-        m.Equation(_gk_sum(x) == 1.0)
         b = _Builder(m, x, M, waste_n, confidence, ucomp)
+        # engine-canonical SLSQP parameterization (optimize.py: constraints
+        # sum(x) == 1, waste_loading = x[0]): the x vector is the oxide-basis
+        # contribution fraction; the calcined glass is x @ M / sum(x @ M) and
+        # is evaluated on that normalized basis.
+        m.Equation(_gk_sum(x) == 1.0)
 
         # ---- property expressions (each model value is a named intermediate
         # so APM equation lines stay short)

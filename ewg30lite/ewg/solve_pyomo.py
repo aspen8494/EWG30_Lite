@@ -46,6 +46,21 @@ def _apm_from_gekko(waste: Dict[str, float], seed_x: Optional[list],
     os.environ.pop("EWG_NOOBJ", None)
     os.environ.pop("EWG_SEEDFP", None)
     os.environ.pop("EWG_SEEDFP2", None)
+    # scale the seed into the model's S_g = 1 parameterization (the builder
+    # holds the GLASS (calcined) mass at 1, so a raw engine recipe sums to
+    # S = sum(x @ M); without the scale IPOPT starts far infeasible on S_g)
+    from ewg30lite.ewg import optimize as _O
+    from ewg30lite.ewg.optimize_gekko import GFC_NAMES as _GN
+    if seed_x is not None:
+        try:
+            import numpy as _np
+            _M = _O._rows(dict(waste))
+            _raw = _np.asarray(seed_x[:11], dtype=float) @ _M
+            _s = float(_raw.sum())
+            if _s > 1e-9:
+                seed_x = [float(v) / _s for v in seed_x]
+        except Exception:
+            pass
     G.formulate_gekko._seed_x = seed_x
     try:
         G.formulate_gekko(dict(waste), confidence=confidence, verbose=False,
