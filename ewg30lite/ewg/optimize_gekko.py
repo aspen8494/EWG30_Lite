@@ -34,6 +34,9 @@ import numpy as np
 
 from .gfc import GFCS, GFC_NAMES
 from .optimize import FULL_OXIDES, _rows
+# Cr2O3 GFC => final glass Cr2O3 <= 0.6 wt% (optimize.py CR2O3_MAX); x is the
+# component-oxide-in-glass basis (wt% = 100 x_k) so the x-bound is 0.006
+CR2O3_MAX_X = 0.006
 from . import properties as P
 MW = P.MW  # per-oxide molar masses (properties.MW, NOT gfc.MW)
 
@@ -405,8 +408,11 @@ def formulate_gekko(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
         for i, nm in enumerate(names):
             if nm == "V2O5" and not allow_v2o5_now:
                 (x[i]).upper = 0.0
-            if nm == "Cr2O3" and not allow_cr2o3:
-                (x[i]).upper = 0.0
+            if nm == "Cr2O3":
+                # EWG3.0 §3.4 (mirror of optimize.py bounds): Cr2O3 GFC =>
+                # final glass Cr2O3 <= 0.6 wt%; x is the component-oxide-in-
+                # glass basis (wt% = 100 x_k), so the bound is 0.006
+                (x[i]).upper = CR2O3_MAX_X if allow_cr2o3 else 0.0
             if nm != "Waste":
                 pass
         b = _Builder(m, x, M, waste_n, confidence, ucomp)

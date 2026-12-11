@@ -59,6 +59,18 @@ def _apm_from_gekko(waste: Dict[str, float], seed_x: Optional[list],
             _s = float(_raw.sum())
             if _s > 1e-9:
                 seed_x = [float(v) / _s for v in seed_x]
+                # keep GFC caps satisfied after scaling (Cr2O3 <= 0.6 wt% on
+                # the component-oxide-in-glass basis, x <= 0.006): s can be
+                # < 1 and inflate capped variables above their bound, which
+                # makes the seed infeasible and strands the solver's search
+                seed_x = [min(v, 0.006) if nm == "Cr2O3" else v
+                          for nm, v in zip(["Waste"] + list(_GN), seed_x)]
+                _res = float(
+                    (_np.asarray(seed_x[:11], dtype=float) @ _M).sum())
+                if abs(_res - 1.0) > 1e-9:
+                    seed_x = [float(v) / _res for v in seed_x]
+                    seed_x = [min(v, 0.006) if nm == "Cr2O3" else v
+                              for nm, v in zip(["Waste"] + list(_GN), seed_x)]
         except Exception:
             pass
     G.formulate_gekko._seed_x = seed_x
