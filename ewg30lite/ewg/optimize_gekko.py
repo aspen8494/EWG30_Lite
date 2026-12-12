@@ -710,7 +710,10 @@ def formulate_gekko(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
                     return h
                 continue
             if x[0].value:
-                h = _harvest(m, x, names, mgo)
+                # mgo (per-margin objective handles) is not in this scope and
+                # is unused by _harvest beyond dict bookkeeping — pass None
+                # (the failure-path harvest above already does).
+                h = _harvest(m, x, names, None)
                 if h is not None:
                     return h
         # Short-iteration ladder: the APOPT/IPOPT binaries stall late in the
