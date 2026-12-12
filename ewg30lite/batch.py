@@ -26,7 +26,7 @@ from openpyxl.styles import Font
 
 from .io_excel import (_CONS_HUMAN, _CONS_UNITS, _BOLD, _HDR_FILL,
                        _NOTE_FONT, _cons_limit, _ws_title, _kv_table,
-                       _write_gfc_batch_table, recipe_basis,
+                       _write_gfc_batch_table, batch_size,
                        WASTE_OXIDES, USER_OXIDES_60)
 from .ewg.gfc import EXAMPLE_WASTES, GFC_NAMES
 from .ewg.optimize import FULL_OXIDES
@@ -220,6 +220,8 @@ def solve_batch(wastes, settings: Dict[str, float],
                 res = optimize.formulate(dict(waste), confidence=conf)
             # normalize across engines
             res.setdefault("wl_physical", res.get("waste_loading", 0.0))
+            res["_waste"] = dict(waste)  # for attribution-based recipes
+            res["_confidence"] = conf
             ev = res.get("evaluation")
             if ev is None and res.get("glass"):
                 ev = P.evaluate(dict(res["glass"]), confidence=conf)
@@ -274,14 +276,18 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
         c.fill = _HDR_FILL
     r += 1
     for res in results:
-        wl_phys = res.get("wl_physical") or res.get("waste_loading") or 0.0
-        glass_kg = (wm / wl_phys) if (wm and wl_phys > 0) else None
-        gfc = (recipe_basis(res)["gfc_raw"]
-               if not res.get("error") else
-               (res.get("gfc_raw_mass_fraction") or {}))
+        glass_kg, demand_kg, _rb = batch_size(
+            res, res.get("_waste"), wm or None)
+        wl_show = _rb["wl"] if (_rb.get("wl") is not None
+                                and 0.0 < _rb["wl"] < 1.0) else None
         wl_max = res.get("waste_loading") or 0.0
+        wl_phys = wl_show if wl_show is not None else \
+            (res.get("wl_physical") or res.get("waste_loading") or 0.0)
         note = res.get("error") or res.get("message") or ""
-        if not res.get("error") and \
+        if not res.get("error") and wl_show is None:
+            note += (" | recipe INVALID: degenerate solver result — no "
+                     "physically sensible waste loading")
+        elif not res.get("error") and \
                 abs(wl_max - wl_phys) > 1e-6 * max(1.0, wl_phys):
             note += (f" | raw solver objective {wl_max*100:.4f} wt% sits on a "
                      f"sum(x)={res.get('glass_input_total', 0):.4f} basis; "
@@ -291,7 +297,7 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
                 "PASS" if res.get("success") else "FAIL",
                 wl_phys * 100.0,
                 glass_kg,
-                sum(gfc.values()) * glass_kg if glass_kg else None,
+                demand_kg,
                 "PASS" if res.get("success") else "FAIL",
                 res.get("secs"),
                 note]
@@ -324,7 +330,7 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
             "3.5 basis; the column sums to exactly 100 with the Waste row). "
             "Batch sized from the physical waste loading.")
         wm_here = wm if not res.get("error") else None
-        r = _write_gfc_batch_table(ws, r, res, wm_here)
+        r = _write_gfc_batch_table(ws, r, res, wm_here, res.get("_waste"))
         r += 1
         ws.cell(row=r, column=1, value="Result").font = _BOLD
         ws.cell(row=r, column=2,

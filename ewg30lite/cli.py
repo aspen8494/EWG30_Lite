@@ -72,6 +72,8 @@ def _run_single(waste, settings, engine, out_path) -> int:
     """One waste, classic single-workbook output (slsqp) or batch sheet (apopt)."""
     t0 = time.time()
     res = _solve_engine(waste, settings, engine)
+    res["_waste"] = dict(waste)      # attribution-based recipe/sizing
+    res["_confidence"] = settings.get("confidence", 0.90)
     elapsed = time.time() - t0
     if engine == "slsqp" and res.get("evaluation") is not None:
         write_output(res, waste, settings, out_path)
