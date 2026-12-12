@@ -26,6 +26,7 @@ from openpyxl.styles import Font
 
 from .io_excel import (_CONS_HUMAN, _CONS_UNITS, _BOLD, _HDR_FILL,
                        _NOTE_FONT, _cons_limit, _ws_title, _kv_table,
+                       _write_gfc_batch_table, recipe_basis,
                        WASTE_OXIDES, USER_OXIDES_60)
 from .ewg.gfc import EXAMPLE_WASTES, GFC_NAMES
 from .ewg.optimize import FULL_OXIDES
@@ -273,8 +274,11 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
         c.fill = _HDR_FILL
     r += 1
     for res in results:
-        glass_kg = (wm / res["waste_loading"]) if (wm and res["waste_loading"]) else None
-        gfc = res.get("gfc_raw_mass_fraction") or {}
+        wl_phys = res.get("wl_physical") or res.get("waste_loading") or 0.0
+        glass_kg = (wm / wl_phys) if (wm and wl_phys > 0) else None
+        gfc = (recipe_basis(res)["gfc_raw"]
+               if not res.get("error") else
+               (res.get("gfc_raw_mass_fraction") or {}))
         vals = [res["name"], res.get("engine", ""),
                 "PASS" if res.get("success") else "FAIL",
                 res["waste_loading"] * 100.0,
@@ -299,54 +303,20 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
 
     for i, res in enumerate(results, 1):
         stem = _sheet_stem(i, res["name"])
-        glass_kg = (wm / res["waste_loading"]) if (wm and res["waste_loading"]) else None
         conf = res.get("confidence", 0.90)
         ev = res.get("evaluation")
         glass = res.get("glass") or {}
-        x = res.get("x") or {}
-        gfc = res.get("gfc_raw_mass_fraction") or {}
 
         ws = wb.create_sheet(f"{stem} Recipe")
         r = _ws_title(
-            ws, f"Waste '{res['name']}' — GFC recipe",
-            "Standard basis as in PNNL-38953 Table 3.5: 'Component oxide in "
-            "glass (wt%)' = oxide mass fraction of the GLASS contributed by "
-            "each component (decision variable x_k × 100); the Waste row "
-            "equals the waste loading.")
-        for j, h in enumerate(["Component", "Component oxide in glass (wt%)",
-                               "As-fired mass fraction of glass output",
-                               "As-fired kg"], 1):
-            c = ws.cell(row=r, column=j, value=h)
-            c.font = _BOLD
-            c.fill = _HDR_FILL
-        r += 1
-        xgfc_sum = float(sum(x.get(n, 0.0) for n in GFC_NAMES))
-        wl = res["waste_loading"]
-        ws.cell(row=r, column=1, value="Waste").font = _BOLD
-        c = ws.cell(row=r, column=2, value=100.0 * (1.0 - xgfc_sum))
-        c.number_format = "0.000000"
-        if glass_kg:
-            c3 = ws.cell(row=r, column=3, value=wl)
-            c3.number_format = "0.000000"
-            ws.cell(row=r, column=4, value=wl * glass_kg).number_format = "0.000"
-        r += 1
-        for name in list(GFC_NAMES):
-            xk = x.get(name, 0.0)
-            raw = gfc.get(name)
-            if xk <= 1e-9 and (not raw or raw <= 1e-9):
-                continue
-            ws.cell(row=r, column=1, value=name)
-            c = ws.cell(row=r, column=2, value=100.0 * xk)
-            c.number_format = "0.000000"
-            if raw is not None:
-                ws.cell(row=r, column=3, value=raw).number_format = "0.000000"
-                if glass_kg:
-                    ws.cell(row=r, column=4,
-                            value=raw * glass_kg).number_format = "0.000"
-            r += 1
-        ws.cell(row=r, column=1, value="Total (GFC only)").font = _BOLD
-        c = ws.cell(row=r, column=2, value=100.0 * xgfc_sum)
-        c.number_format = "0.000000"
+            ws, f"Waste '{res['name']}' — GFC batch recipe",
+            "Batch application table: required as-fired kg of each chemical "
+            "per batch, its fraction of the total melt feed, and its "
+            "component-oxide mass fraction of the GLASS (PNNL-38953 Table "
+            "3.5 basis; the column sums to exactly 100 with the Waste row). "
+            "Batch sized from the physical waste loading.")
+        wm_here = wm if not res.get("error") else None
+        r = _write_gfc_batch_table(ws, r, res, wm_here)
         r += 1
         ws.cell(row=r, column=1, value="Result").font = _BOLD
         ws.cell(row=r, column=2,
@@ -354,7 +324,6 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
                 + (f" — {res.get('message')}" if res.get("message") else "")
                 + (f" — ERROR {res['error']}" if res.get("error") else ""))
         ws.cell(row=r, column=2).font = _NOTE_FONT
-        ws.column_dimensions["A"].width = 30
 
         ws = wb.create_sheet(f"{stem} Constraints")
         r = _ws_title(
