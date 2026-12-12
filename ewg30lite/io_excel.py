@@ -404,6 +404,8 @@ def write_output(res: Dict, waste: Dict[str, float], settings: Dict[str, float],
 
     # -------- Summary
     ws = wb.active
+    if ws is None:
+        ws = wb.create_sheet()  # pragma: no cover (openpyxl always provides)
     ws.title = "Summary"
     r = _ws_title(
         ws, "EWG3.0 Glass Formulation — Summary",
@@ -412,16 +414,27 @@ def write_output(res: Dict, waste: Dict[str, float], settings: Dict[str, float],
         "ewg.optimize.formulate.")
     r = _kv_table(ws, r, [
         ("Optimizer success", "PASS" if res["success"] else "FAIL", res["message"]),
-        ("Waste loading (max)", res["waste_loading"] * 100.0, "wt%"),
-        ("Waste loading (physical: waste oxide / glass)", res["wl_physical"] * 100.0, "wt%"),
-        ("Glass mass", glass_kg, "kg" if glass_kg else "(set waste_mass_kg > 0 in Settings)"),
+        ("Waste loading", res["wl_physical"] * 100.0, "wt% (waste oxide in glass)"),
+        ("Glass mass", glass_kg, "kg"),
         ("Waste mass (input)", waste_mass_kg or None, "kg"),
         ("Total GFC demand", (sum(recipe_basis(res)["gfc_raw"].values()) * glass_kg
                                if glass_kg else None), "kg (as-fired)"),
-        ("Glass input basis total", res["glass_input_total"], "-"),
         ("Upred confidence", conf, "-"),
         ("All glass constraints pass", "PASS" if ev.all_pass else "FAIL", ""),
     ], headers=("Quantity", "Value", "Units / note"))
+    wl_max = res.get("waste_loading") or 0.0
+    if abs(wl_max - res["wl_physical"]) > 1e-6 * max(1.0, res["wl_physical"]):
+        _sx = res.get("glass_input_total") or 0.0
+        r = _kv_table(ws, r, [
+            ("Raw solver objective", wl_max * 100.0,
+             f"wt percent: the raw solver result sits on a sum(x)={_sx:.4f} "
+             "basis; every quantity in this workbook is sized on the "
+             "physical loading above, which reproduces the same glass"),
+        ], headers=("Quantity", "Value", "Units / note"))
+    for rr in range(5, r):
+        c = ws.cell(row=rr, column=2)
+        if isinstance(c.value, float):
+            c.number_format = "0.000" if c.value > 2.0 else "0.000000"
     ws.column_dimensions["A"].width = 44
     ws.column_dimensions["B"].width = 22
     ws.column_dimensions["C"].width = 60
