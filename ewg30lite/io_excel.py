@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -240,6 +240,212 @@ def read_template(path: str) -> Tuple[Dict[str, float], Dict[str, float]]:
 
 
 # ---------------------------------------------------------------- output
+def recipe_basis(res: Dict, waste: Optional[Dict[str, float]] = None) -> Dict:
+    """Compute the batch/recipe basis for a solver result.
+
+    Every number the recipe table shows is derived from the glass itself:
+    glass = (x @ rows) / sum(x @ rows) is invariant to any uniform rescale
+    of x, so x is first re-based to sum(x)==1 and then EVERY row's
+    component-oxide-in-glass wt% is computed as
+        100 * (x_j * row_j_oxide_total) / sum(x @ rows),
+    which sums to exactly 100 by construction for EVERY result — including
+    degenerate close-out candidates whose raw x violated sum(x)==1 or
+    produced a nonsensical 'waste loading'.  The waste loading used for
+    batch sizing is the attribution value (waste-oxide share of glass), not
+    the raw solver objective.
+
+    Returns dict with keys:
+      xn        x re-based to sum(x)==1
+      pct       {name: wt%} per component (Waste + GFCs), sums to exactly 100
+      gfc_raw   as-fired chemical mass fraction per unit glass output
+      wl        attribution waste loading (fraction of glass from waste)
+      glass_tot sum(x @ rows) (glass-oxide mass per rebased-x unit)
+      invalid   True when no usable recipe can be derived
+      sum_x_raw raw sum(x) before re-basing (audit)
+    """
+    from .ewg.gfc import GFCS, GFC_NAMES
+    names = ["Waste"] + list(GFC_NAMES)
+    xn = {k: float(v) for k, v in (res.get("x") or {}).items()}
+    tot = sum(xn.get(n, 0.0) for n in names)
+    sum_x_raw = tot
+    invalid = not (tot > 1e-9)
+    if not invalid:
+        xn = {k: v / tot for k, v in xn.items()}
+        if xn.get("Waste", 0.0) <= 0.0:
+            invalid = True  # no waste in the melt at all -> no recipe
+    pct: Dict[str, float] = {}
+    wl = None
+    glass_tot = None
+    if waste and not invalid:
+        try:
+            import numpy as _np
+            from .ewg.optimize import _rows as _rows_f
+            _mass = _np.asarray(_rows_f({k: float(v)
+                                         for k, v in waste.items()}))
+            _xv = _np.asarray([xn.get(n, 0.0) for n in names])
+            _gt = float((_xv @ _mass).sum())
+            if _gt > 1e-12 and _gt == _gt:  # not NaN
+                glass_tot = _gt
+                wl = float(_xv[0] * _mass[0].sum() / _gt)
+                for j, nm in enumerate(names):
+                    pct[nm] = 100.0 * float(_xv[j] * _mass[j].sum()) / _gt
+        except Exception:
+            glass_tot = None
+    gfc_raw = {k: float(v) for k, v in
+               (res.get("gfc_raw_mass_fraction") or {}).items()}
+    if not gfc_raw:
+        for nm in GFC_NAMES:
+            y = sum(GFCS[nm].values())
+            if xn.get(nm, 0.0) > 1e-12 and y > 1e-12:
+                gfc_raw[nm] = xn[nm] / y
+    return {"xn": xn, "sum_x_raw": sum_x_raw, "gfc_raw": gfc_raw,
+            "invalid": invalid, "pct": pct, "wl": wl, "glass_tot": glass_tot}
+
+
+def batch_size(res: Dict, waste: Optional[Dict[str, float]] = None,
+               waste_mass_kg: Optional[float] = None):
+    """Shared batch sizing for every output writer: one basis — the
+    waste-oxide share of the glass from recipe_basis (attribution), with the
+    engine readouts as fallback.  Returns (glass_kg, gfc_demand_kg, rb)."""
+    rb = recipe_basis(res, waste)
+    wl = rb["wl"]
+    if wl is None or not (0.0 < wl < 1.0):
+        wl = res.get("wl_physical") or res.get("waste_loading") or 0.0
+    if not (0.0 < wl < 1.0) or not waste_mass_kg or rb["invalid"]:
+        return None, None, rb
+    glass_kg = waste_mass_kg / wl
+    gt = rb.get("glass_tot")
+    demand = 0.0
+    if gt:
+        try:
+            from .ewg.gfc import GFCS
+            for nm in rb["xn"]:
+                if nm == "Waste":
+                    continue
+                y = sum(GFCS[nm].values())
+                xk = rb["xn"].get(nm, 0.0)
+                if xk > 1e-12 and y > 1e-12:
+                    demand += (xk / y / gt) * glass_kg
+        except Exception:
+            demand = None
+    return glass_kg, demand, rb
+
+
+def _write_gfc_batch_table(ws, r, res, waste_mass_kg,
+                           waste: Optional[Dict[str, float]] = None):
+    """Write the practical per-batch GFC table used by every output writer.
+
+    Columns: Component | Required as-fired (kg per batch) | As-fired fraction
+    of melt feed (wt%) | Component oxide in glass (wt%, T3.5).  All values
+    come from recipe_basis(): the oxide-in-glass column is the glass's own
+    per-component attribution and therefore sums to EXACTLY 100 for every
+    result, and the Waste row is the waste-oxide share of the glass (the
+    sizing basis for the kg columns and the glass-output quantity below).
+    Degenerate results (negative/degenerate waste share) are flagged
+    INVALID instead of emitting nonsense numbers.
+    """
+    from .ewg.gfc import GFC_NAMES
+    rb = recipe_basis(res, waste)
+    pct, wl_attr, glass_tot = rb["pct"], rb["wl"], rb["glass_tot"]
+    xn, gfc_raw, sum_x_raw = rb["xn"], rb["gfc_raw"], rb["sum_x_raw"]
+    # sizing basis: attribution loading when available, engine readouts as
+    # fallback for legacy paths without the waste vector
+    wl = wl_attr if (wl_attr is not None and 0.0 < wl_attr < 1.0) else \
+        (res.get("wl_physical") or res.get("waste_loading") or 0.0)
+    usable = (not rb["invalid"]) and (pct or not waste) and 0.0 < wl < 1.0
+    glass_kg = (waste_mass_kg / wl) if (waste_mass_kg and usable) else None
+    # as-fired chemical kg per glass unit — exact: chemical k per rebased-x
+    # unit is x_k/y_k and the glass oxide mass per that unit is glass_tot
+    gfc_raw_kg = {}
+    if glass_kg and glass_tot:
+        for nm in GFC_NAMES:
+            y = 0.0
+            try:
+                from .ewg.gfc import GFCS
+                y = sum(GFCS[nm].values())
+            except Exception:
+                y = 0.0
+            xk = xn.get(nm, 0.0)
+            if xk > 1e-12 and y > 1e-12:
+                gfc_raw_kg[nm] = (xk / y / glass_tot) * glass_kg
+    waste_raw_kg = waste_mass_kg or None
+    feed_tot = (waste_raw_kg + sum(gfc_raw_kg.values())
+                if (waste_raw_kg is not None and glass_kg) else None)
+    for j, h in enumerate(["Component", "Required as-fired (kg per batch)",
+                           "As-fired fraction of melt feed (wt%)",
+                           "Component oxide in glass (wt%, T3.5)"], 1):
+        c = ws.cell(row=r, column=j, value=h)
+        c.font = _BOLD
+        c.fill = _HDR_FILL
+    r += 1
+    _DISPLAY = {"BoricAcid": "Boric acid", "Na2CO3": "Soda ash (Na2CO3)",
+                "Li2CO3": "Lithium carbonate", "Cr2O3": "Chromia (Cr2O3)",
+                "Silica": "Silica (SiO2)", "Kyanite": "Kyanite",
+                "Wollastonite": "Wollastonite", "Zincite": "Zincite (ZnO)",
+                "Zircon": "Zircon", "V2O5": "Vanadia (V2O5)"}
+    pct_sum = 0.0
+    rows = [("Waste", waste_raw_kg)] + [
+        (nm, gfc_raw_kg.get(nm) or None) for nm in GFC_NAMES]
+    for name, kg in rows:
+        is_waste = name == "Waste"
+        disp = "Waste" if is_waste else _DISPLAY.get(name, name)
+        ws.cell(row=r, column=1, value=disp).font = _BOLD if is_waste else Font()
+        if kg is not None:
+            c = ws.cell(row=r, column=2, value=kg)
+            c.number_format = "0.000"
+        if kg is not None and feed_tot:
+            c = ws.cell(row=r, column=3, value=100.0 * kg / feed_tot)
+            c.number_format = "0.0000"
+        if pct:
+            p = pct.get(name, 0.0)
+        elif is_waste:
+            p = 100.0 * wl
+        else:
+            p = 100.0 * xn.get(name, 0.0)
+        if usable:
+            c = ws.cell(row=r, column=4, value=p)
+            c.number_format = "0.000000"
+            pct_sum += p
+        r += 1
+    ws.cell(row=r, column=1, value="TOTAL").font = _BOLD
+    if feed_tot:
+        c = ws.cell(row=r, column=2, value=feed_tot)
+        c.number_format = "0.000"
+        c = ws.cell(row=r, column=3, value=100.0)
+        c.number_format = "0.0000"
+    if usable and pct:
+        c = ws.cell(row=r, column=4, value=pct_sum)
+        c.number_format = "0.000000"
+        c.font = _BOLD
+    r += 1
+    # basis audit note (re-basing is a uniform rescale: the glass, and
+    # therefore every constraint margin, is unchanged — no re-audit needed)
+    if rb["invalid"] or not usable:
+        r = _kv_table(ws, r, [
+            ("Recipe basis", "INVALID",
+             "no physically sensible recipe could be derived from this "
+             "solver result (degenerate or negative waste share) — the "
+             "table above is intentionally blank and must not be used"),
+        ], headers=("Basis audit", "Value", "Note"))
+        ws.column_dimensions["A"].width = 30
+        return r
+    if waste and abs(sum_x_raw - 1.0) > 1e-4:
+        r = _kv_table(ws, r, [
+            ("sum(x) of raw solver vector", sum_x_raw,
+             "re-based to sum(x)=1 for this table; the glass is invariant "
+             "to this rescale, so all constraint margins are unchanged"),
+        ], headers=("Basis audit", "Value", "Note"))
+    if glass_kg:
+        r = _kv_table(ws, r, [
+            ("Glass output (kg per batch)", glass_kg,
+             "waste mass / waste-oxide share of glass"),
+            ("Total melt feed (kg per batch)", feed_tot,
+             "waste + all GFCs, as-fired"),
+        ], headers=("Quantity", "Value", "Units"))
+    ws.column_dimensions["A"].width = 30
+    return r
+
+
 def _ws_title(ws, text, note=""):
     ws.cell(row=1, column=1, value=text).font = Font(bold=True, size=13)
     r = 2
@@ -272,32 +478,52 @@ def write_output(res: Dict, waste: Dict[str, float], settings: Dict[str, float],
     application's Excel export (Campaign-detail + Glass Formers & Glass +
     Glass Properties & Constraints information, single formulation)."""
     if waste_mass_kg := settings.get("waste_mass_kg", 0.0):
-        glass_kg = waste_mass_kg / res["waste_loading"]
+        glass_kg, demand_kg, _rb = batch_size(res, waste, waste_mass_kg)
     else:
         glass_kg = None
+        demand_kg = None
+        _rb = recipe_basis(res, waste)
     conf = settings.get("confidence", 0.90)
     ev = res["evaluation"]
     wb = Workbook()
 
     # -------- Summary
     ws = wb.active
+    if ws is None:
+        ws = wb.create_sheet()  # pragma: no cover (openpyxl always provides)
     ws.title = "Summary"
     r = _ws_title(
         ws, "EWG3.0 Glass Formulation — Summary",
         "Optimizer: maximize waste loading subject to the PNNL-38953 (EWG3.0) "
         "Table 3.1 constraint set, identical to the full application's "
         "ewg.optimize.formulate.")
+    _wl_show = _rb["wl"] if (_rb.get("wl") is not None
+                             and 0.0 < _rb["wl"] < 1.0) else None
     r = _kv_table(ws, r, [
         ("Optimizer success", "PASS" if res["success"] else "FAIL", res["message"]),
-        ("Waste loading (max)", res["waste_loading"] * 100.0, "wt%"),
-        ("Waste loading (physical: waste oxide / glass)", res["wl_physical"] * 100.0, "wt%"),
-        ("Glass mass", glass_kg, "kg" if glass_kg else "(set waste_mass_kg > 0 in Settings)"),
+        ("Waste loading",
+         _wl_show * 100.0 if _wl_show is not None else "INVALID",
+         "wt% (waste oxide in glass)" if _wl_show is not None
+         else "degenerate solver result — quantities below are not sized"),
+        ("Glass mass", glass_kg, "kg"),
         ("Waste mass (input)", waste_mass_kg or None, "kg"),
-        ("Total GFC demand", sum(res["gfc_raw_mass_fraction"].values()) * glass_kg if glass_kg else None, "kg (as-fired)"),
-        ("Glass input basis total", res["glass_input_total"], "-"),
+        ("Total GFC demand", demand_kg, "kg (as-fired)"),
         ("Upred confidence", conf, "-"),
         ("All glass constraints pass", "PASS" if ev.all_pass else "FAIL", ""),
     ], headers=("Quantity", "Value", "Units / note"))
+    wl_max = res.get("waste_loading") or 0.0
+    if _wl_show is not None and abs(wl_max - _wl_show) > 1e-6 * max(1.0, _wl_show):
+        _sx = res.get("glass_input_total") or 0.0
+        r = _kv_table(ws, r, [
+            ("Raw solver objective", wl_max * 100.0,
+             f"wt percent: the raw solver result sits on a sum(x)={_sx:.4f} "
+             "basis; every quantity in this workbook is sized on the "
+             "physical loading above, which reproduces the same glass"),
+        ], headers=("Quantity", "Value", "Units / note"))
+    for rr in range(5, r):
+        c = ws.cell(row=rr, column=2)
+        if isinstance(c.value, float):
+            c.number_format = "0.000" if c.value > 2.0 else "0.000000"
     ws.column_dimensions["A"].width = 44
     ws.column_dimensions["B"].width = 22
     ws.column_dimensions["C"].width = 60
@@ -318,68 +544,16 @@ def write_output(res: Dict, waste: Dict[str, float], settings: Dict[str, float],
         ws.cell(row=r, column=3, value=mf * 100.0).number_format = "0.0000"
         r += 1
 
-    # -------- GFC recipe (standard basis; mirrors the full application's export)
-    from .ewg.gfc import GFCS, GFC_NAMES
+    # -------- GFC recipe (practical batch basis; shared table writer)
     ws = wb.create_sheet("GFC_Recipe")
     r = _ws_title(
-        ws, "Glass-forming chemicals (GFC) — formulation",
-        "Standard basis as in PNNL-38953 Table 3.5: 'Component oxide in glass "
-        "(wt%)' = oxide mass fraction of the GLASS contributed by each "
-        "component (the optimizer decision variable x_k, times 100; the "
-        "Waste row equals the waste loading).  Supporting columns give the "
-        "as-fired chemical demand: raw mass fraction of glass-melt input = "
-        "x_k / oxide_yield_k, and absolute kg = raw fraction × glass mass "
-        "(same convention as the full application's Glass Formers & Glass "
-        "export).")
-    for j, h in enumerate(["Component",
-                           "Component oxide in glass (wt%)",
-                           "As-fired mass fraction of glass output",
-                           "As-fired kg"], 1):
-        c = ws.cell(row=r, column=j, value=h)
-        c.font = _BOLD
-        c.fill = _HDR_FILL
-    r += 1
-    xgfc_sum = float(sum(res["x"].get(n, 0.0) for n in GFC_NAMES if n in res["x"]))
-    wl = res["waste_loading"]
-    _DISPLAY = {"BoricAcid": "Boric acid", "Na2CO3": "Soda ash (Na2CO3)",
-                "Li2CO3": "Lithium carbonate", "Cr2O3": "Chromia (Cr2O3)",
-                "Silica": "Silica (SiO2)", "Kyanite": "Kyanite",
-                "Wollastonite": "Wollastonite", "Zincite": "Zincite (ZnO)",
-                "Zircon": "Zircon", "V2O5": "Vanadia (V2O5)"}
-    ws.cell(row=r, column=1, value="Waste").font = _BOLD
-    c = ws.cell(row=r, column=2, value=100.0 * (1.0 - xgfc_sum))
-    c.number_format = "0.000000"
-    if glass_kg:
-        ws.cell(row=r, column=3, value=wl).number_format = "0.000000"
-        ws.cell(row=r, column=4, value=wl * glass_kg).number_format = "0.000"
-    r += 1
-    ordered = [n for n in GFC_NAMES if n in res["x"]]
-    for name in ordered:
-        xk = res["x"].get(name, 0.0)
-        raw = res["gfc_raw_mass_fraction"].get(name)
-        if xk <= 1e-9 and (not raw or raw <= 1e-9):
-            continue
-        ws.cell(row=r, column=1, value=_DISPLAY.get(name, name))
-        c = ws.cell(row=r, column=2, value=100.0 * xk)
-        c.number_format = "0.000000"
-        if raw is not None:
-            ws.cell(row=r, column=3, value=raw).number_format = "0.000000"
-            if glass_kg:
-                ws.cell(row=r, column=4, value=raw * glass_kg).number_format = "0.000"
-        r += 1
-    ws.cell(row=r, column=1, value="Total (GFC only)").font = _BOLD
-    c = ws.cell(row=r, column=2, value=100.0 * xgfc_sum)
-    c.number_format = "0.000000"
-    if glass_kg:
-        ws.cell(row=r, column=4, value=sum(res["gfc_raw_mass_fraction"].values()) * glass_kg)
-    r += 1
-    ws.cell(row=r, column=1, value="Total").font = _BOLD
-    if glass_kg:
-        ws.cell(row=r, column=4,
-                value=wl * glass_kg + sum(res["gfc_raw_mass_fraction"].values()) * glass_kg)
-    r += 2
-    r = _kv_table(ws, r, [("Total glass (kg)", glass_kg, "")],
-                  headers=("Quantity", "Value", "Units"))
+        ws, "Glass-forming chemicals (GFC) — batch recipe",
+        "Batch application table: required as-fired kg of each chemical per "
+        "batch, its fraction of the total melt feed, and its component-oxide "
+        "mass fraction of the GLASS (PNNL-38953 Table 3.5 basis; the column "
+        "sums to exactly 100 with the Waste row).  Batch sized from the "
+        "physical waste loading (waste oxide / glass).")
+    r = _write_gfc_batch_table(ws, r, res, waste_mass_kg, waste)
     ws.column_dimensions["A"].width = 30
 
     # -------- Glass composition (mirrors Glass composition sections)
