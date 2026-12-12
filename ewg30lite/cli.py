@@ -38,8 +38,11 @@ def _summary_text(res, settings) -> str:
     lines = [
         "=== EWG3.0 glass formulation (lite CLI) ===",
         f"Optimizer success : {'PASS' if res['success'] else 'FAIL'} ({res['message']})",
-        f"Waste loading     : {res['waste_loading']*100:.6f} wt% "
-        f"(physical {res['wl_physical']*100:.6f} wt%)",
+        f"Waste loading     : {res['wl_physical']*100:.4f} wt% (waste oxide in glass)"
+        + (f"  [raw solver objective {res['waste_loading']*100:.4f} wt% on a "
+           f"sum(x)={res.get('glass_input_total', 0):.4f} basis]"
+           if abs((res.get('waste_loading') or 0) - res['wl_physical'])
+           > 1e-6 * max(1.0, res['wl_physical']) else ""),
         f"Upred confidence  : {settings.get('confidence', 0.90)}",
     ]
     if wm:
@@ -76,8 +79,9 @@ def _run_single(waste, settings, engine, out_path) -> int:
     else:
         write_batch_output([dict(res, name="Waste 1", engine=engine,
                                  secs=elapsed)], settings, out_path)
+        wl = res.get('wl_physical') or res.get('waste_loading') or 0.0
         print(f"Waste 1: {'PASS' if res.get('success') else 'FAIL'}"
-              f"  wl={100.0*(res.get('waste_loading') or 0.0):.4f}%")
+              f"  wl={100.0*wl:.4f}%")
     print(f"Solve time: {elapsed:.1f} s")
     print(f"Workbook written: {os.path.abspath(out_path)}")
     return 0
@@ -88,7 +92,7 @@ def _run_batch(pairs, settings, engine, out_path) -> int:
     results = solve_batch(pairs, settings, engine=engine,
                           on_progress=lambda nm, r: print(
                               f"  {nm}: {'PASS' if r.get('success') else 'FAIL'}"
-                              f"  wl={100.0*(r.get('waste_loading') or 0.0):.4f}%"
+                              f"  wl={100.0*(r.get('wl_physical') or r.get('waste_loading') or 0.0):.4f}%"
                               f"  {r.get('secs')} s", flush=True))
     write_batch_output(results, settings, out_path)
     npass = sum(1 for r in results if r.get("success"))
@@ -96,7 +100,7 @@ def _run_batch(pairs, settings, engine, out_path) -> int:
           f"(engine={engine}, confidence {settings.get('confidence', 0.90)}) "
           f"in {time.time()-t0:.1f} s")
     for r in results:
-        wl = (r.get("waste_loading") or 0.0) * 100.0
+        wl = (r.get("wl_physical") or r.get("waste_loading") or 0.0) * 100.0
         if r.get("error"):
             print(f"  {r['name']:<16} ERROR {r['error']}")
         else:

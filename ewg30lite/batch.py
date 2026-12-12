@@ -265,8 +265,8 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
         "One row per waste column of the input template; each column carries "
         "its own composition.  Optimizer: maximize waste loading subject to "
         "the PNNL-38953 (EWG3.0) Table 3.1 constraint set per waste.")
-    for j, h in enumerate(["Waste", "Engine", "Result", "Waste loading (max)",
-                           "Waste loading (physical)", "Glass mass (kg)",
+    for j, h in enumerate(["Waste", "Engine", "Result",
+                           "Waste loading (wt%)", "Glass mass (kg)",
                            "GFC demand (kg, as-fired)", "All constraints",
                            "Solve time (s)", "Note"], 1):
         c = ws.cell(row=r, column=j, value=h)
@@ -279,25 +279,33 @@ def write_batch_output(results: List[Dict], settings: Dict[str, float],
         gfc = (recipe_basis(res)["gfc_raw"]
                if not res.get("error") else
                (res.get("gfc_raw_mass_fraction") or {}))
+        wl_max = res.get("waste_loading") or 0.0
+        note = res.get("error") or res.get("message") or ""
+        if not res.get("error") and \
+                abs(wl_max - wl_phys) > 1e-6 * max(1.0, wl_phys):
+            note += (f" | raw solver objective {wl_max*100:.4f} wt% sits on a "
+                     f"sum(x)={res.get('glass_input_total', 0):.4f} basis; "
+                     f"this row is sized on the physical loading "
+                     f"{wl_phys*100:.4f} wt% (same glass)")
         vals = [res["name"], res.get("engine", ""),
                 "PASS" if res.get("success") else "FAIL",
-                res["waste_loading"] * 100.0,
-                res["wl_physical"] * 100.0,
+                wl_phys * 100.0,
                 glass_kg,
                 sum(gfc.values()) * glass_kg if glass_kg else None,
                 "PASS" if res.get("success") else "FAIL",
                 res.get("secs"),
-                res.get("error") or res.get("message") or ""]
+                note]
         for j, v in enumerate(vals, 1):
             c = ws.cell(row=r, column=j)
             if isinstance(v, float):
                 c.value = v
-                c.number_format = "0.000000" if j in (4, 5) else "General"
+                c.number_format = {4: "0.0000", 5: "0.000",
+                                   6: "0.000", 8: "0.0"}.get(j, "General")
             elif v is not None:
                 c.value = v
         r += 1
-    for col, w in (("A", 24), ("B", 12), ("C", 8), ("D", 20), ("E", 22),
-                   ("F", 16), ("G", 24), ("H", 14), ("I", 14), ("J", 60)):
+    for col, w in (("A", 24), ("B", 14), ("C", 8), ("D", 18), ("E", 16),
+                   ("F", 24), ("G", 14), ("H", 12), ("I", 60)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A3"
 
