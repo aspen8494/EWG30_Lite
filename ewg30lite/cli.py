@@ -38,7 +38,7 @@ def _summary_text(res, settings) -> str:
     lines = [
         "=== EWG3.0 glass formulation (lite CLI) ===",
         f"Optimizer success : {'PASS' if res['success'] else 'FAIL'} ({res['message']})",
-        f"Waste loading     : {res['wl_physical']*100:.4f} wt% (waste oxide in glass)"
+        f"Waste loading     : {res['wl_physical']*100:.6f} wt% (waste oxide in glass)"
         + (f"  [raw solver objective {res['waste_loading']*100:.4f} wt% on a "
            f"sum(x)={res.get('glass_input_total', 0):.4f} basis]"
            if abs((res.get('waste_loading') or 0) - res['wl_physical'])
