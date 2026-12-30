@@ -12,6 +12,22 @@ sys.path.insert(0, ROOT)
 
 from ewg30lite.io_excel import build_template, read_template  # noqa: E402
 from ewg30lite.ewg.gfc import EXAMPLE_WASTES  # noqa: E402
+from ewg30lite.batch import build_batch_template, read_batch_template  # noqa: E402
+
+
+def test_batch_template_creates_requested_waste_columns(tmp_path):
+    p = str(tmp_path / "batch.xlsx")
+    build_batch_template(p, n_wastes=3)
+    from openpyxl import load_workbook as lw
+    wb = lw(p, data_only=True)
+    ws = wb["Waste_Vector"]
+    assert [ws.cell(row=1, column=col).value for col in range(2, 5)] == [
+        "Mass fraction", "Waste 2", "Waste 3"]
+    wastes, _ = read_batch_template(p)
+    assert len(wastes) == 2  # the blank spare Waste 3 column is ignored
+    assert wastes[1][0] == "Waste 2"
+
+
 def test_template_round_trip(tmp_path):
     p = str(tmp_path / "tpl.xlsx")
     build_template(p)

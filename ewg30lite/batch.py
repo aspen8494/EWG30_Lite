@@ -100,17 +100,15 @@ def build_batch_template(path: str, n_wastes: int = 4,
     from openpyxl.styles import Alignment
     ws = wb["Waste_Vector"]
     max_row = ws.max_row
-    for k in range(2, n_wastes + 1):  # data columns 2..n_wastes
-        j = k  # column index (B=2 primary, C=3 first extra...)
-        if j == 2:
-            continue
-        c = ws.cell(row=1, column=j, value=f"Waste {k}")
+    for waste_index in range(2, n_wastes + 1):
+        j = waste_index + 1  # B is waste 1; C is waste 2.
+        c = ws.cell(row=1, column=j, value=f"Waste {waste_index}")
         c.font = _BOLD
         c.fill = _HDR_FILL
         c.alignment = Alignment(horizontal="center")
         # demo-fill only the first extra column with the High F example so
         # the unedited template immediately solves 2 wastes; the rest are blank
-        if k == 3:
+        if waste_index == 2:
             ex = EXAMPLE_WASTES["High F"]
             for i in range(2, max_row + 1):
                 ox = ws.cell(row=i, column=1).value
