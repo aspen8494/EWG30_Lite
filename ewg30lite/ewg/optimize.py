@@ -401,12 +401,24 @@ def formulate(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
         # anchors are seeded from these)
         ladder_res = [cand[2] for cand in ladder_cands if cand is not None]
 
+        # Simplicity guard used by EVERY close-out solve: the phase-F point
+        # must live on the composition simplex.  Earlier versions solved the
+        # violation descent without the Σx == 1 equality, and the resulting
+        # candidates could leave the simplex (measured on the EWG30_Lite QA
+        # harness: 'High Al2O3' columns summed to ~5x; the glass itself is
+        # invariant to a uniform rescale, but x, waste_loading and the GFC
+        # kg bookkeeping were corrupted).  The glass is UNCHANGED by this
+        # constraint (1e-16), so anchors only get their bookkeeping fixed.
+        _sim = {"type": "eq", "fun": lambda x: x.sum() - 1.0,
+                "jac": lambda x: np.ones(len(x))}
+
         x_seed = None  # best feasible close-out point found
         for scale in (0.995, 0.99, 0.985, 0.98, 0.975, 0.95, 0.90, 0.80, 0.65, 0.45):
             anchor = min(wl_top * scale, wl_top)
             kw = {} if viol_jac is None else {"jac": viol_jac}
             ac = [{"type": "eq", "fun": lambda x: x[0] - anchor,
-                   "jac": lambda x: np.array([1.0] + [0.0] * (len(x) - 1))}]
+                   "jac": lambda x: np.array([1.0] + [0.0] * (len(x) - 1))},
+                  _sim]
             def _anchor_run(seed):
                 return minimize(viol, seed, method="SLSQP", bounds=bounds,
                                 constraints=ac,
@@ -454,9 +466,12 @@ def formulate(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
                 x_seed = ra.x
                 break  # highest feasible anchor reached -> reclaim WL below
         if x_seed is None:
-            # fallback: free feasibility descent from the best iterate
+            # fallback: free feasibility descent from the best iterate (the
+            # simplex equality is carried here too — a "feasible" point off
+            # the simplex is not a glass recipe)
             kw = {} if viol_jac is None else {"jac": viol_jac}
             rf = minimize(viol, best[2].x, method="SLSQP", bounds=bounds,
+                          constraints=[_sim],
                           options={"maxiter": 2000, "ftol": 1e-10}, **kw)
             g_f = dict(zip(FULL_OXIDES, glass_of(rf.x)))
             ev_f = P.evaluate(g_f, confidence=confidence, ucomp=ucomp)
@@ -480,6 +495,17 @@ def formulate(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
                 best = cand2
     feas, wl, res, gfinal, ev = best
     x = res.x
+
+    # Defensive re-base (EWG30_Lite output-audit, 2026-11): if any path left
+    # x off the composition simplex, a UNIFORM rescale restores Σx == 1 with
+    # the glass invariant to 1e-16 (glass_of renormalizes); margins, upred
+    # and constraints computed on that glass are unchanged, so `ev` and
+    # `gfinal` are kept as-is.  Flag the result so consumers can surface a
+    # basis-audit note instead of silently shipping inconsistent kg numbers.
+    sum_x = float(x.sum())
+    degenerate_basis = abs(sum_x - 1.0) > 1e-6
+    if degenerate_basis:
+        x = x / sum_x
 
     # V2O5 gate (§3.4): pre-retention glass gSO3 >= 0.7 wt% -> re-solve allowing
     # the V2O5 GFC; keep the better (feasible, higher-WL) formulation.
@@ -507,8 +533,8 @@ def formulate(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
 
     # Physical waste loading = waste-oxide mass / glass mass.  With the oxide-
     # fraction convention (fix #6), glass = Σ x_k e_k sums to 1 exactly (the
-    # eq-constraint enforces it), so x[0] IS the physical WL — no residual
-    # deflation.  Report both for audit.
+    # eq-constraint + defensive re-base enforce it), so x[0] IS the physical
+    # WL — no residual deflation.  Report both for audit.
     tot_glass_input = float((x @ M).sum())
     wl_physical = float(x[0]) / max(tot_glass_input, 1e-9)
 
@@ -516,6 +542,7 @@ def formulate(waste: Dict[str, float], allow_v2o5: Optional[bool] = None,
         "success": bool(res.success), "message": res.message,
         "waste_loading": float(x[0]), "wl_physical": wl_physical,
         "glass_input_total": tot_glass_input,
+        "sum_x": sum_x, "degenerate_basis": bool(degenerate_basis),
         "x": dict(zip(names, map(float, x))),
         "glass": gfinal, "gfc_raw_mass_fraction": gfcs_used,
         "evaluation": ev,
