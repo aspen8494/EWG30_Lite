@@ -68,6 +68,15 @@ def solve_apopt(waste: Dict[str, float], confidence: float = 0.90,
                         "glass": rs0.get("glass"),
                         "message": "GEKKO->APOPT (local solver 3; reference-optimum seed floor)",
                         "engine": "gekko-apopt", "all_pass": True,
+                        # full fidelity with the slsqp path: the same
+                        # margins verdict, physical readouts and confidence,
+                        # so downstream writers/audit never diverge
+                        "evaluation": rs0.get("evaluation"),
+                        "wl_physical": rs0.get("wl_physical"),
+                        "confidence": confidence,
+                        "glass_input_total": rs0.get("glass_input_total"),
+                        "gfc_raw_mass_fraction": rs0.get("gfc_raw_mass_fraction"),
+                        "sum_x": float(sum(rs0["x"].values())),
                     }
                 if verbose:
                     print(f"   seed floor wl={best['waste_loading']:.6f}")
